@@ -207,6 +207,8 @@ class T3Reader:
         self._logs: dict[str, _Log] = {}
         # The roots of other checkouts that touched paths came from; see checkouts().
         self._checkouts: set[str] = set()
+        # The user's parent overrides, read again at each scan; see _read_parents().
+        self._parents: dict[str, str] = {}
 
     def close(self) -> None:
         self._conn.close()
@@ -341,14 +343,34 @@ class T3Reader:
         marks = ",".join("?" * len(ids))
         rows = {r[0]: r for r in self._conn.execute(
             columns + f"project_id IN ({marks}) AND updated_at >= ?", (*ids, cutoff))}
-        missing = {_parent_of(r) for r in rows.values()} - rows.keys() - {None}
+        self._parents = self._read_parents()
+        missing = {self._parent(r) for r in rows.values()} - rows.keys() - {None}
         while missing:
             marks = ",".join("?" * len(missing))
             found = {r[0]: r for r in self._conn.execute(
                 columns + f"thread_id IN ({marks})", tuple(missing))}
             rows.update(found)
-            missing = {_parent_of(r) for r in found.values()} - rows.keys() - {None}
+            missing = {self._parent(r) for r in found.values()} - rows.keys() - {None}
         return rows
+
+    def _read_parents(self) -> dict[str, str]:
+        """The user's parent overrides: `.agentmap/parents.json` of the project, child thread id to parent thread id.
+
+        T3 Code records a thread's parent once, at its creation. A thread that another coordinator took over by a
+        message keeps its old parent there. This file names the thread that commands it now. A missing or broken
+        file gives no overrides.
+        """
+        try:
+            found = json.loads((Path(self._root) / ".agentmap" / "parents.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(found, dict):
+            return {}
+        return {k: v for k, v in found.items() if isinstance(k, str) and isinstance(v, str) and k != v}
+
+    def _parent(self, row: tuple) -> str | None:
+        """The thread's parent on the board: the user's override, else T3 Code's record."""
+        return self._parents.get(row[0], _parent_of(row))
 
     def _thread(self, row: tuple) -> AgentThread:
         thread_id, title, created_at, updated_at, payload_json = row
@@ -364,7 +386,7 @@ class T3Reader:
         state = "needs_you" if details.needs_you else liveness
         model = (payload.get("modelSelection") or {}).get("model")
         return AgentThread(
-            id=thread_id, parent_id=_parent_of(row), title=title,
+            id=thread_id, parent_id=self._parent(row), title=title,
             provider=_provider(payload.get("providerInstanceId") or ""), model=model,
             state=state, created_at=_parse(created_at), updated_at=_parse(updated_at),
             now=details.now, thought=_text_of(details.thought),
